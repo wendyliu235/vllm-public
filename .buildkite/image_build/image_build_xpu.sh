@@ -90,7 +90,10 @@ PY
   kernel_version="${selection[1]}"
   wheel_url="${selection[2]}"
   wheel_sha256="${selection[3]}"
-  IMAGE="$REGISTRY/$REPO:${BUILDKITE_COMMIT}-kernel-${wheel_sha256:0:12}-${BUILDKITE_JOB_ID}-xpu"
+  # Per-build tag: the pipeline generator writes it into the pod spec of
+  # intel-gpu-k8s steps at upload time, before the wheel is picked.
+  : "${BUILDKITE_BUILD_ID:?Kernel nightly requires a Buildkite build}"
+  IMAGE="$REGISTRY/$REPO:${BUILDKITE_COMMIT}-kernel-nightly-${BUILDKITE_BUILD_ID}-xpu"
   mkdir -p build/xpu-kernel-wheel
   info_file="build/xpu-kernel-wheel/kernel-wheel-info.txt"
   printf 'wheel=%s\nversion=%s\nurl=%s\nsha256=%s\nimage=%s\n' \
