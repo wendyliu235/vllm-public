@@ -5,16 +5,16 @@
 Run `pytest tests/quantization/test_quant_lm_head_true.py --forked`.
 """
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from compressed_tensors.quantization import preset_name_to_scheme
 
+from tests.config_utils import create_test_model_config
 from tests.quantization.utils import load_model_without_vllm_runner
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQLinearMethod
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
 )
@@ -76,10 +76,9 @@ def test_quantized_lm_head_matches_linear(
     dist_init, default_vllm_config, preset, quant_format, bias
 ):
     """An explicitly quantized head must produce the same logits as a linear layer."""
-    default_vllm_config.model_config = SimpleNamespace(
-        dtype=torch.bfloat16, head_dtype=None
-    )
+    default_vllm_config.model_config = create_test_model_config(dtype=torch.bfloat16)
     default_vllm_config.kernel_config.linear_backend = "humming"
+    quant_config: QuantizationConfig
     if quant_format is None:
         quant_config = ModelOptNvFp4Config(
             quant_method=preset,

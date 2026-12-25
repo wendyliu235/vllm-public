@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import mmap
+import threading
 from collections.abc import Collection, Iterable, Mapping
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
-import msgspec
 import numpy as np
 import pytest
 
@@ -18,7 +20,8 @@ from kvcr.types import (
     BlockKey,
     CacheTier,
     InventoryEvent,
-    MemDescriptor,
+    KVCRStartupError,
+    MemoryRef,
     OpEntryResult,
     OpEntryStatus,
     OpHandle,
@@ -34,11 +37,27 @@ from vllm.v1.kv_offload.base import (
     Medium,
     OffloadKey,
     ReqContext,
+    ScheduleEndContext,
     make_offload_key,
 )
-from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
+from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
+from vllm.v1.kv_offload.tiering.base import (
+    ClaimResult,
+    JobResult,
+    ParentContext,
+    TransferJob,
+)
+from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.kvcr import manager as kvcr_manager
 from vllm.v1.kv_offload.tiering.kvcr.manager import KVCRSecondaryTierManager
+from vllm.v1.kv_offload.tiering.manager import (
+    JobKind,
+    TieringTransferJob,
+)
+
+
+def _parent_ctx(view):
+    return ParentContext(threading.Lock(), view)
 
 
 def _op_entries(
@@ -77,12 +96,11 @@ class RecordingKVCR:
         self.stats: OffloadingConnectorStats | None = None
         self.submit_hint_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.discard_hint_calls: list[str] = []
+        self.align_sequence_calls: list[tuple[list[BlockKey], bool]] = []
         self.deliver_calls: list[
-            tuple[OpHandle, dict[BlockKey, list[MemDescriptor]], str | None]
+            tuple[OpHandle, dict[BlockKey, list[MemoryRef]], str | None]
         ] = []
-        self.deposit_calls: list[
-            tuple[OpHandle, dict[BlockKey, list[MemDescriptor]]]
-        ] = []
+        self.deposit_calls: list[tuple[OpHandle, dict[BlockKey, list[MemoryRef]]]] = []
         self.completed: list[tuple[OpHandle, dict[BlockKey, OpEntryResult]]] = []
         self._next_op_handle = 1
 
@@ -91,6 +109,11 @@ class RecordingKVCR:
 
     def discard_hint(self, request_id: str) -> None:
         self.discard_hint_calls.append(request_id)
+
+    def align_sequence(
+        self, keys: list[BlockKey], use_current_time: bool = False
+    ) -> None:
+        self.align_sequence_calls.append((list(keys), use_current_time))
 
     def query(
         self,
@@ -107,7 +130,7 @@ class RecordingKVCR:
 
     def deliver(
         self,
-        blocks: Mapping[BlockKey, list[MemDescriptor]],
+        blocks: Mapping[BlockKey, list[MemoryRef]],
         request_id: str | None = None,
     ) -> OpHandle:
         op_handle = self._next_op_handle
@@ -118,7 +141,7 @@ class RecordingKVCR:
 
     def deposit(
         self,
-        blocks: Mapping[BlockKey, list[MemDescriptor]],
+        blocks: Mapping[BlockKey, list[MemoryRef]],
     ) -> OpHandle:
         op_handle = self._next_op_handle
         self._next_op_handle += 1
@@ -156,22 +179,52 @@ class _ExternalPolicy(FIFOPolicy):
 def _job(
     job_id: int,
     req_context: ReqContext,
-    key: OffloadKey | None = None,
+    key: OffloadKey,
     chunk_id: int = 0,
+    position: int | None = None,
 ) -> TransferJob:
-    return TransferJob(
+    chunk_ids = np.array([chunk_id], dtype=np.int64)
+    return TieringTransferJob(
         job_id=job_id,
-        keys=[key if key is not None else OffloadKey(b"k0")],
-        chunk_ids=np.array([chunk_id], dtype=np.int64),
-        is_promotion=True,
+        keys=[key],
+        kind=JobKind.PROMOTION,
         req_context=req_context,
+        alloc_fn=lambda keys, _positions, ctx: (list(keys), chunk_ids),
+        positions={key: position} if position is not None else {},
     )
+
+
+def _store_job(
+    job_id: int,
+    req_context: ReqContext,
+    key: OffloadKey,
+    chunk_id: int = 0,
+    position: int | None = None,
+) -> TransferJob:
+    chunk_ids = np.array([chunk_id], dtype=np.int64)
+    return TieringTransferJob(
+        job_id=job_id,
+        req_context=req_context,
+        keys=[key],
+        kind=JobKind.STORE,
+        chunk_ids=chunk_ids,
+        positions={key: position} if position is not None else {},
+    )
+
+
+def _deliver_raises(
+    blocks: Mapping[BlockKey, list[MemoryRef]],
+    request_id: str | None = None,
+) -> OpHandle:
+    raise RuntimeError("deliver rejected")
 
 
 def _make_tier(
     monkeypatch,
     kvcr: RecordingKVCR,
     *,
+    startup_error: BaseException | None = None,
+    primary_kv_view: memoryview | None = None,
     enable_telemetry: bool = False,
     secondary_g2_slots: int = 0,
     kvcr_service_socket_path: str | None = None,
@@ -182,6 +235,7 @@ def _make_tier(
     g3: dict[str, object] | None = None,
     control_ports: list[int] | None = None,
     data_parallel_rank_local: int | None = None,
+    backpressure: dict[str, Any] | None = None,
 ) -> KVCRSecondaryTierManager:
     def make_control(_bind_host, bind_port, advertise_host):
         return _StubControlChannel(f"tcp://{advertise_host}:{int(bind_port)}")
@@ -194,11 +248,31 @@ def _make_tier(
         kvcr.constructor_bindings = bindings
         kvcr.framework_control = bindings.framework_control
         kvcr.inventory_sink = bindings.inventory_sink
+        if startup_error is not None:
+            raise startup_error
         return kvcr
 
     monkeypatch.setattr(kvcr_manager, "KVCR", make_kvcr)
     monkeypatch.setattr(kvcr_manager, "ZmqPeerControlChannel", make_control)
-    return KVCRSecondaryTierManager(
+    tier_config = {
+        "type": "kvcr",
+        "router_capabilities": ["router_hint"],
+        "control_host": "127.0.0.1",
+        "control_ports": control_ports if control_ports is not None else [7777],
+        "control_advertise_host": "127.0.0.1",
+        "enable_telemetry": enable_telemetry,
+        "secondary_g2_slots": secondary_g2_slots,
+        "kvcr_service_socket_path": kvcr_service_socket_path,
+        "compatibility_digest": compatibility_digest,
+        "policy": policy,
+        "g3": g3,
+        "local_dram_backend": "UCX",
+        "remote_fw_dram_backend": "UCX",
+    }
+    if backpressure is not None:
+        tier_config["backpressure"] = backpressure
+    tier = SecondaryTierFactory.create_secondary_tier(
+        tier_config=tier_config,
         offloading_spec=SimpleNamespace(
             config=SimpleNamespace(
                 parallel=SimpleNamespace(
@@ -210,21 +284,59 @@ def _make_tier(
                 self_describing_kv_events=self_describing_kv_events,
             ),
         ),
-        primary_kv_view=memoryview(np.zeros((4, 16), dtype=np.int8)),
-        tier_type="kvcr",
-        router_capabilities=["router_hint"],
-        control_host="127.0.0.1",
-        control_ports=control_ports if control_ports is not None else [7777],
-        control_advertise_host="127.0.0.1",
-        enable_telemetry=enable_telemetry,
-        secondary_g2_slots=secondary_g2_slots,
-        kvcr_service_socket_path=kvcr_service_socket_path,
-        compatibility_digest=compatibility_digest,
-        policy=policy,
-        g3=g3,
-        local_dram_backend="UCX",
-        remote_fw_dram_backend="UCX",
+        parent_ctx=_parent_ctx(
+            primary_kv_view
+            if primary_kv_view is not None
+            else memoryview(np.zeros((4, 16), dtype=np.int8))
+        ),
     )
+    assert isinstance(tier, KVCRSecondaryTierManager)
+    return tier
+
+
+@pytest.mark.parametrize(
+    "error_type", [RuntimeError, KVCRStartupError, KeyboardInterrupt]
+)
+@pytest.mark.parametrize("secondary_g2_slots", [0, 1])
+def test_startup_failure_cleanup(monkeypatch, error_type, secondary_g2_slots):
+    """Unsafe failures must hold a buffer export so nothing can unmap memory
+    native work may still write into. Ordinary failures release everything."""
+    retained: list[object] = []
+    monkeypatch.setattr(kvcr_manager, "_RETAINED_NATIVE_BUFFERS", retained)
+    close = Mock()
+    monkeypatch.setattr(_StubControlChannel, "close", close)
+    unsafe = error_type is not RuntimeError
+
+    mapping = mmap.mmap(-1, mmap.PAGESIZE)
+    primary_kv_view = memoryview(mapping)
+    local_mapping = mmap.mmap(-1, mmap.PAGESIZE) if secondary_g2_slots else None
+    monkeypatch.setattr(
+        kvcr_manager, "mmap", SimpleNamespace(mmap=lambda *_: local_mapping)
+    )
+
+    with pytest.raises(error_type, match="startup failed"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            startup_error=error_type("startup failed"),
+            primary_kv_view=primary_kv_view,
+            secondary_g2_slots=secondary_g2_slots,
+        )
+
+    assert close.call_count == (0 if unsafe else 1)
+    # Drop the test's own export, leaving only whatever the manager retained:
+    # the mapping is unmappable afterwards only if that retention covers it.
+    primary_kv_view.release()
+    mappings = [mapping] if local_mapping is None else [mapping, local_mapping]
+    if local_mapping is not None:
+        assert local_mapping.closed is not unsafe
+    for region in mappings:
+        if unsafe:
+            with pytest.raises(BufferError):
+                region.close()
+    retained.clear()
+    for region in mappings:
+        region.close()
 
 
 def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
@@ -248,7 +360,11 @@ def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
         compatibility_digest="Opaque-Digest",
     )
     assert kvcr.config is not None
-    assert kvcr.config.pool_layouts == [("", tier._primary_row_stride)]
+    assert kvcr.config.pool_layouts == [("", tier.block_size_bytes)]
+    (region,) = kvcr.backend_configs.framework_regions
+    assert region.addr == np.asarray(tier._primary_kv_view).ctypes.data
+    assert (region.size, region.stride or region.size, region.count) == (16, 16, 4)
+    assert (region.label, region.mem_type, region.device_Id) == ("", "DRAM", 0)
     assert kvcr.backend_configs.local_dram is None
 
 
@@ -269,10 +385,19 @@ def test_kvcr_tier_converts_g3_paths(monkeypatch, tmp_path):
     )
 
 
-def test_kvcr_tier_adapts_request_and_load(monkeypatch):
-    """Check hint forwarding, key conversion, load descriptors, and cleanup."""
+@pytest.mark.parametrize(
+    "backpressure",
+    [None, {"backpressure_cls": "EMABackpressureDetector"}],
+    ids=["default", "backpressure"],
+)
+def test_kvcr_tier_adapts_request_and_load(monkeypatch, backpressure):
+    """Factory-created tiers preserve configuration and complete hinted loads."""
     kvcr = RecordingKVCR()
-    tier = _make_tier(monkeypatch, kvcr)
+    tier = _make_tier(monkeypatch, kvcr, backpressure=backpressure)
+    if backpressure is None:
+        assert tier.bp_detector is None
+    else:
+        assert isinstance(tier.bp_detector, EMABackpressureDetector)
     kv_hint = KvHintsEnvelope(protocol_version="0.1", message_id="msg", actions=[])
     ctx = ReqContext(
         req_id="req",
@@ -284,19 +409,17 @@ def test_kvcr_tier_adapts_request_and_load(monkeypatch):
 
     tier.on_new_request(ctx)
 
-    assert kvcr.submit_hint_calls == [
-        ((), {"request_id": "req", "hints": msgspec.to_builtins(kv_hint)})
-    ]
+    assert kvcr.submit_hint_calls == [((), {"request_id": "req", "hints": kv_hint})]
 
     bindings = kvcr.constructor_bindings
     assert bindings is not None
     assert bindings.key_adapter is not None
     monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "0")
-    decode = bindings.key_adapter.decode
+    encode_to_router = bindings.key_adapter.encode_to_router
     hash_123 = (123).to_bytes(8, "big")
-    assert decode(BlockKey(bytes(key))) == hash_123
-    assert decode(BlockKey(bytes(same_hash_other_group))) == hash_123
-    assert decode(BlockKey(bytes(other_key))) == (124).to_bytes(8, "big")
+    assert encode_to_router(BlockKey(bytes(key))) == hash_123
+    assert encode_to_router(BlockKey(bytes(same_hash_other_group))) == hash_123
+    assert encode_to_router(BlockKey(bytes(other_key))) == (124).to_bytes(8, "big")
 
     tier.submit_load(_job(7, ctx, key=key, chunk_id=2))
 
@@ -306,9 +429,8 @@ def test_kvcr_tier_adapts_request_and_load(monkeypatch):
     assert request_id == "req"
     assert list(blocks) == [key]
     (descriptor,) = blocks[key]
-    assert descriptor.end_point_name == kvcr.nixl_agent_name
-    assert descriptor.addr == tier._primary_base_addr + 2 * 16
-    assert descriptor.size == 16
+    assert descriptor == MemoryRef(end_point_name=kvcr.nixl_agent_name, element_index=2)
+    assert type(descriptor.element_index) is int
     assert list(tier.get_finished_jobs()) == [JobResult(7, True)]
 
     # Here we verify that request cleanup discards the request-scoped hint in
@@ -317,14 +439,88 @@ def test_kvcr_tier_adapts_request_and_load(monkeypatch):
     assert kvcr.discard_hint_calls == ["req"]
 
 
-def test_kvcr_tier_allows_request_without_router_hint(monkeypatch):
-    """Keep router hints optional for requests from non-hint-aware routers."""
+@pytest.mark.parametrize(
+    ("computed", "in_flight", "total_tokens", "expected_keys"),
+    [
+        (None, None, None, 5),
+        (32, 16, 64, 1),
+        (16, 16, 64, 0),
+        (64, 0, 64, 4),
+        (80, 0, 80, 4),
+    ],
+)
+def test_kvcr_tier_refreshes_processed_prefix(
+    monkeypatch, computed, in_flight, total_tokens, expected_keys
+):
+    """Refresh only processed keys on request completion."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
 
-    tier.on_new_request(ReqContext(req_id="req"))
+    keys = [make_offload_key(bytes([index]), 0) for index in range(5)]
+    ctx = ReqContext(
+        req_id="req",
+        num_computed_tokens=computed,
+        num_in_flight_tokens=in_flight,
+        num_prompt_tokens=64 if computed is not None else None,
+        num_tokens=total_tokens if computed is not None else None,
+    )
+    tier.on_new_request(ctx)
+    tier.on_request_keys(keys, [16, 32, 48, 64, 80], ctx)
+    tier.on_request_finished(ctx)
 
     assert kvcr.submit_hint_calls == []
+    assert kvcr.align_sequence_calls == (
+        [(keys[:expected_keys], True)] if expected_keys else []
+    )
+
+
+def test_kvcr_tier_aligns_untransferred_keys_after_request_finished(monkeypatch):
+    """A job that transfers only the tail aligns the request's earlier keys, even
+    ones reported after its submission, and even when it completes after the
+    request finished and its ID was reused."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    head, tail, reused = map(OffloadKey, (b"h", b"t", b"r"))
+    ctx = ReqContext(req_id="req")
+    tier.on_request_keys([tail], [32], ctx)
+    tier.submit_store(_store_job(1, ctx, key=tail, position=32))
+    tier.on_request_keys([head], [16], ctx)
+    tier.on_request_finished(ctx)
+    tier.on_request_keys([reused], [16], ctx)
+    tier.submit_store(_store_job(2, ctx, key=reused, position=16))
+
+    assert list(tier.get_finished_jobs()) == [JobResult(1, True), JobResult(2, True)]
+    tier.on_request_finished(ctx)
+    assert kvcr.align_sequence_calls == [
+        ([head, tail], True),
+        ([head, tail], False),
+        ([reused], False),
+        ([reused], True),
+    ]
+
+
+def test_kvcr_tier_batches_consecutive_completions(monkeypatch):
+    """Batch consecutive completions of one request, without reordering
+    requests that share keys."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    head, middle, tail, future = map(OffloadKey, (b"h", b"m", b"t", b"f"))
+    ctx, ctx_next = ReqContext(req_id="req"), ReqContext(req_id="req")
+    other = ReqContext(req_id="other")
+    tier.on_request_keys([tail, head, future], [48, 16, 64], ctx)
+    tier.on_request_keys([head, middle], [16, 32], ctx_next)
+    tier.on_request_keys([head], [16], other)
+    tier.submit_store(_store_job(7, ctx, key=tail, position=48))
+    tier.submit_load(_job(8, ctx_next, key=middle, position=32))
+    tier.submit_store(_store_job(9, other, key=head, position=16))
+    tier.submit_load(_job(10, ctx_next, key=middle, position=32))
+
+    assert [job.job_id for job in tier.get_finished_jobs()] == [7, 8, 9, 10]
+    assert kvcr.align_sequence_calls == [
+        ([head, middle, tail], False),
+        ([head], False),
+        ([head, middle], False),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -345,13 +541,23 @@ def test_kvcr_tier_maps_query_status(monkeypatch, status, expected):
     assert tier.lookup(OffloadKey(b"k0"), ReqContext(req_id="req")) is expected
 
 
-def test_kvcr_tier_serves_primary_pin_request(monkeypatch):
-    """Hold primary-tier hits until KVCR releases the corresponding pin."""
+@pytest.mark.parametrize(
+    ("job_keys", "chunk_ids", "success"),
+    [
+        (None, [1, 3], True),
+        ((b"k2", b"k0"), [3, 1], True),
+        ((b"k0", b"other"), [1, 3], False),
+    ],
+    ids=["original-keys", "reordered-keys", "unexpected-key"],
+)
+def test_kvcr_tier_serves_primary_pin_request(
+    monkeypatch, job_keys, chunk_ids, success
+):
+    """Validate pin jobs and hold accepted hits until KVCR releases the pin."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
     keys = (BlockKey(b"k0"), BlockKey(b"k1"), BlockKey(b"k2"))
     hit_keys = (keys[0], keys[2])
-    chunk_ids = {keys[0]: 1, keys[2]: 5}
     lifecycle: list[str] = []
 
     class Parent:
@@ -362,34 +568,56 @@ def test_kvcr_tier_serves_primary_pin_request(monkeypatch):
         def lookup(self, key, req_context):
             return LookupResult.HIT if key in hit_keys else LookupResult.MISS
 
-        def create_store_job(self, requested_keys, req_context):
-            return TransferJob(
-                job_id=11,
-                keys=requested_keys,
-                chunk_ids=np.array([chunk_ids[key] for key in requested_keys]),
-                is_promotion=True,
-                req_context=req_context,
+        def claim_hits(self, requested_keys, req_context, *, promote=True):
+            assert promote is False
+            claimed = (
+                tuple(key for key in requested_keys if key in hit_keys)
+                if job_keys is None
+                else job_keys
+            )
+            return ClaimResult(
+                TieringTransferJob(
+                    job_id=11,
+                    keys=claimed,
+                    chunk_ids=np.array(chunk_ids, dtype=np.int32),
+                    kind=JobKind.SERVE,
+                    req_context=req_context,
+                ),
+                pending_keys=[],
+                missing_keys=[],
+                rejected_keys=[],
             )
 
         def on_request_finished(self, req_context):
             lifecycle.append("finished")
 
+        def on_demand(self, demanded_keys, at):
+            demands.append(set(demanded_keys))
+
+    demands: list[set] = []
     bindings = kvcr.constructor_bindings
     assert bindings is not None
     request = bindings.request_pin(keys)
 
     tier.serve_external_requests(Parent())
+    # A pin request that is served is a demand for the hit keys.
+    assert demands == ([set(hit_keys)] if success else [])
 
     [(queued_request, result)] = bindings.poll_pin_results()
     assert queued_request == request
+    assert lifecycle == ["new", "finished"]
+    if not success:
+        assert result is None
+        assert list(tier.get_finished_jobs()) == [JobResult(11, False)]
+        return
     assert result is not None
     pin_handle, descriptors = result
     assert descriptors[keys[1]] is None
     block_descriptors = descriptors[keys[2]]
     assert block_descriptors is not None
     (descriptor,) = block_descriptors
-    assert descriptor.addr == (tier._primary_base_addr + 5 * tier._primary_row_stride)
-    assert lifecycle == ["new", "finished"]
+    assert descriptor == MemoryRef(end_point_name=kvcr.nixl_agent_name, element_index=3)
+    assert type(descriptor.element_index) is int
 
     polls = 0
 
@@ -406,14 +634,41 @@ def test_kvcr_tier_serves_primary_pin_request(monkeypatch):
     assert list(tier.get_finished_jobs()) == [JobResult(11, True)]
 
 
-def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(monkeypatch):
+def test_kvcr_enable_telemetry_rejects_a_string(monkeypatch):
+    with pytest.raises(ValueError, match="enable_telemetry must be a boolean"):
+        KVCRSecondaryTierManager.build_metric_definitions({"enable_telemetry": "false"})
+    with pytest.raises(ValueError, match="enable_telemetry must be a boolean"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            enable_telemetry="false",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    ("metric_name", "labelnames", "labels", "value"),
+    [
+        ("kvcr_transfer_blocks", ("operation",), ("remote_deliver",), 2),
+        (
+            "kvcr_unserved_blocks",
+            ("scope", "reason"),
+            ("remote_deliver", "not_resident"),
+            128,
+        ),
+    ],
+    ids=["transfer-blocks", "unserved-blocks"],
+)
+def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(
+    monkeypatch, metric_name, labelnames, labels, value
+):
     """Keep telemetry opt-in and namespace metrics only at the vLLM boundary."""
     assert KVCRSecondaryTierManager.build_metric_definitions({}) == {}
     definitions = KVCRSecondaryTierManager.build_metric_definitions(
         {"enable_telemetry": True}
     )
     assert "vllm:kvcr_duration_seconds" in definitions
-    assert "vllm:kvcr_transfer_blocks" in definitions
+    namespaced_name = f"vllm:{metric_name}"
+    assert definitions[namespaced_name].labelnames == labelnames
 
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr, enable_telemetry=True)
@@ -421,17 +676,13 @@ def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(monkeypatch):
     assert bindings is not None
     assert bindings.stats_factory is not None
     stats = bindings.stats_factory()
-    stats.increase_counter(
-        "kvcr_transfer_blocks",
-        2,
-        ("remote_deliver",),
-    )
+    stats.increase_counter(metric_name, value, labels)
     kvcr.stats = stats
 
     returned = tier.get_stats()
 
     assert returned is stats
-    assert returned.reduce() == {"vllm:kvcr_transfer_blocks:('remote_deliver',)": 2}
+    assert returned.reduce() == {f"{namespaced_name}:{labels}": value}
 
 
 @pytest.mark.parametrize(
@@ -482,14 +733,17 @@ def test_kvcr_tier_stores_and_emits_inventory(monkeypatch):
     local_dram = kvcr.backend_configs.local_dram
     assert local_dram is not None
     assert [(name, size) for name, _, size in local_dram.pools] == [
-        ("", 2 * tier._primary_row_stride)
+        ("", 2 * tier.block_size_bytes)
     ]
 
     key = OffloadKey(b"k0")
-    tier.submit_store(_job(11, ReqContext(req_id="req"), key=key, chunk_id=2))
+    tier.submit_store(_store_job(11, ReqContext(req_id="req"), key, chunk_id=2))
 
     _, blocks = kvcr.deposit_calls[0]
-    assert blocks[key][0].addr == tier._primary_base_addr + 2 * 16
+    assert blocks[key] == [
+        MemoryRef(end_point_name=kvcr.nixl_agent_name, element_index=2)
+    ]
+    assert type(blocks[key][0].element_index) is int
     assert list(tier.get_finished_jobs()) == [JobResult(11, True)]
 
     assert kvcr.inventory_sink is not None
@@ -519,30 +773,121 @@ def test_kvcr_tier_requires_self_describing_inventory_events(monkeypatch):
         )
 
 
-def test_kvcr_tier_accumulates_block_results(monkeypatch):
+def test_kvcr_tier_reports_failed_store_when_deposit_raises(monkeypatch):
+    """A deposit failure is surfaced as a failed JobResult to release pins."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+
+    def deposit_raises(blocks):
+        raise RuntimeError("deposit rejected")
+
+    monkeypatch.setattr(kvcr, "deposit", deposit_raises)
+    tier.submit_store(_store_job(11, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+
+    assert list(tier.get_finished_jobs()) == [JobResult(11, False)]
+
+
+def test_kvcr_tier_reports_failed_load_when_deliver_raises(monkeypatch):
+    """A deliver failure is reported as a failed JobResult."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    tier.submit_load(_job(12, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+
+    assert list(tier.get_finished_jobs()) == [JobResult(12, False)]
+
+
+def test_kvcr_tier_skips_lookups_after_failed_delivery(monkeypatch):
+    """A failed delivery suppresses only that request until it finishes."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    other_ctx = ReqContext(req_id="other")
+    key = OffloadKey(b"k0")
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    assert tier.lookup(key, ctx) is LookupResult.HIT
+    assert tier.lookup(key, other_ctx) is LookupResult.HIT
+
+    tier.submit_load(_job(12, ctx, key, 2))
+    assert tier.lookup(key, ctx) is LookupResult.MISS
+    assert tier.lookup(key, other_ctx) is LookupResult.HIT
+
+    tier.on_request_finished(ctx)
+    assert tier.lookup(key, ctx) is LookupResult.HIT
+
+
+def test_kvcr_tier_clears_failed_delivery_for_preempted_request(monkeypatch):
+    """Preemption clears only the failed request so it can be re-admitted."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    other_ctx = ReqContext(req_id="other")
+    key = OffloadKey(b"k0")
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    tier.submit_load(_job(12, ctx, key, 2))
+    tier.submit_load(_job(13, other_ctx, key, 3))
+    assert tier.lookup(key, ctx) is LookupResult.MISS
+    assert tier.lookup(key, other_ctx) is LookupResult.MISS
+
+    tier.on_schedule_end(ScheduleEndContext((), ("req",), ()))
+    assert tier.lookup(key, ctx) is LookupResult.HIT
+    assert tier.lookup(key, other_ctx) is LookupResult.MISS
+
+
+def test_kvcr_tier_clears_failed_delivery_on_drain(monkeypatch):
+    """A cache reset can retry a request after drain_jobs returns."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    key = OffloadKey(b"k0")
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    tier.submit_load(_job(12, ctx, key, 2))
+    assert tier.lookup(key, ctx) is LookupResult.MISS
+
+    tier.drain_jobs()
+    assert tier.lookup(key, ctx) is LookupResult.HIT
+
+
+@pytest.mark.parametrize(
+    ("successes", "expected"),
+    [
+        ((True, False), JobResult(13, False, {OffloadKey(b"k0")})),
+        ((False, True), JobResult(13, False, {OffloadKey(b"k1")})),
+        ((True, True), JobResult(13, True)),
+    ],
+    ids=["success-then-failure", "failure-then-success", "all-success"],
+)
+def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
     """Wait for every block result and preserve partial success while draining."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
     keys = [OffloadKey(b"k0"), OffloadKey(b"k1")]
     tier.submit_load(
-        TransferJob(
+        TieringTransferJob(
             job_id=13,
             keys=keys,
-            chunk_ids=np.array([0, 1], dtype=np.int64),
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             req_context=ReqContext(req_id="req"),
+            alloc_fn=lambda keys, _positions, ctx: (
+                list(keys),
+                np.array([0, 1], dtype=np.int64),
+            ),
         )
     )
 
     op_handle, _, _ = kvcr.deliver_calls[0]
     kvcr.completed.clear()
-    kvcr.complete(op_handle, {keys[0]: True})
+    kvcr.complete(op_handle, {keys[0]: successes[0]})
     assert list(tier.get_finished_jobs()) == []
 
-    kvcr.complete(op_handle, {keys[1]: False})
+    kvcr.complete(op_handle, {keys[1]: successes[1]})
     tier.drain_jobs()
 
-    [result] = tier.get_finished_jobs()
-    assert result.job_id == 13
-    assert not result.success
-    assert result.successful_keys == {keys[0]}
+    assert list(tier.get_finished_jobs()) == [expected]
