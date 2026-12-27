@@ -1,0 +1,90 @@
+name: Run dpclang nightly validation
+
+on:
+  schedule:
+    - cron: "0 15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-dpclang-nightly
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    if: github.repository == 'wendyliu235/vllm-public' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TEST_BRANCH: add_dpclang_nightly
+      BUILDKITE_ORGANIZATION: ${{ vars.DPCLANG_BUILDKITE_ORGANIZATION }}
+      BUILDKITE_PIPELINE: ${{ vars.DPCLANG_BUILDKITE_PIPELINE }}
+    steps:
+      - name: Check nightly configuration
+        env:
+          PUSH_TOKEN: ${{ secrets.XPU_NIGHTLY_SYNC_TOKEN }}
+          BUILDKITE_TOKEN: ${{ secrets.BUILDKITE_TOKEN }}
+        run: |
+          for name in PUSH_TOKEN BUILDKITE_TOKEN BUILDKITE_ORGANIZATION BUILDKITE_PIPELINE; do
+            if [[ -z ${!name} ]]; then
+              echo "Missing nightly configuration: $name" >&2
+              exit 1
+            fi
+          done
+          [[ $BUILDKITE_ORGANIZATION =~ ^[a-zA-Z0-9_-]+$ && $BUILDKITE_PIPELINE =~ ^[a-zA-Z0-9_-]+$ ]]
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.XPU_NIGHTLY_SYNC_TOKEN }}
+
+      - name: Rebase dpclang branch onto upstream main
+        id: rebase
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/heads/$TEST_BRANCH"
+          previous_commit=$(git rev-parse FETCH_HEAD)
+          git remote add upstream https://github.com/vllm-project/vllm.git
+          git fetch --no-tags upstream main
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --detach "$previous_commit"
+          git rebase upstream/main
+          bash -n .buildkite/image_build/image_build_xpu.sh
+          test -f docker/Dockerfile.dpclang
+          commit=$(git rev-parse HEAD)
+          if [[ $commit != "$previous_commit" ]]; then
+            git push origin "HEAD:refs/heads/$TEST_BRANCH" \
+              "--force-with-lease=refs/heads/$TEST_BRANCH:$previous_commit"
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger trusted Buildkite pipeline
+        env:
+          BUILDKITE_TOKEN: ${{ secrets.BUILDKITE_TOKEN }}
+          DPCLANG_GITHUB_TOKEN: ${{ secrets.DPCLANG_GITHUB_TOKEN }}
+          TEST_COMMIT: ${{ steps.rebase.outputs.commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z $DPCLANG_GITHUB_TOKEN ]]; then
+            echo 'Missing GitHub Actions secret: DPCLANG_GITHUB_TOKEN' >&2
+            exit 1
+          fi
+          payload=$(jq -n --arg commit "$TEST_COMMIT" --arg branch "$TEST_BRANCH" '{
+              commit: $commit,
+              branch: $branch,
+              message: "dpclang nightly validation",
+              env: {NIGHTLY: "1", RUN_ALL: "1", DPCLANG_GITHUB_TOKEN: env.DPCLANG_GITHUB_TOKEN}
+            }')
+          response=$(curl --fail --silent --show-error --max-time 120 \
+            --header @- --header 'Content-Type: application/json' \
+            --data-binary @<(printf '%s' "$payload") \
+            "https://api.buildkite.com/v2/organizations/$BUILDKITE_ORGANIZATION/pipelines/$BUILDKITE_PIPELINE/builds" \
+            <<< "Authorization: Bearer $BUILDKITE_TOKEN")
+          build_url=$(jq -er '.web_url | strings | select(length > 0)' <<< "$response")
+          printf 'Buildkite: %s\nCommit: %s\n' "$build_url" "$TEST_COMMIT" | tee -a "$GITHUB_STEP_SUMMARY"
