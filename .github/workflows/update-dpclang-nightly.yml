@@ -35,7 +35,7 @@ jobs:
           done
           [[ $BUILDKITE_ORGANIZATION =~ ^[a-zA-Z0-9_-]+$ && $BUILDKITE_PIPELINE =~ ^[a-zA-Z0-9_-]+$ ]]
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: main
           fetch-depth: 0
@@ -75,16 +75,30 @@ jobs:
             echo 'Missing GitHub Actions secret: DPCLANG_GITHUB_TOKEN' >&2
             exit 1
           fi
-          payload=$(jq -n --arg commit "$TEST_COMMIT" --arg branch "$TEST_BRANCH" '{
+          payload=$(jq -n --arg commit "$TEST_COMMIT" --arg branch "wendyliu235:$TEST_BRANCH" '{
               commit: $commit,
               branch: $branch,
-              message: "dpclang nightly validation",
+              message: "dpclang nightly validation\n\nPR #78196",
+              pull_request_id: 78196,
+              pull_request_base_branch: "main",
+              pull_request_repository: "https://github.com/wendyliu235/vllm-public.git",
+              ignore_pipeline_branch_filters: true,
               env: {NIGHTLY: "1", RUN_ALL: "1", DPCLANG_GITHUB_TOKEN: env.DPCLANG_GITHUB_TOKEN}
             }')
-          response=$(curl --fail --silent --show-error --max-time 120 \
+          if ! response=$(curl --fail-with-body --silent --show-error --max-time 120 \
             --header @- --header 'Content-Type: application/json' \
             --data-binary @<(printf '%s' "$payload") \
             "https://api.buildkite.com/v2/organizations/$BUILDKITE_ORGANIZATION/pipelines/$BUILDKITE_PIPELINE/builds" \
-            <<< "Authorization: Bearer $BUILDKITE_TOKEN")
+            <<< "Authorization: Bearer $BUILDKITE_TOKEN"); then
+            details=$(jq -cRs '
+              split(env.BUILDKITE_TOKEN) | join("[REDACTED]") |
+              split(env.DPCLANG_GITHUB_TOKEN) | join("[REDACTED]") |
+              fromjson? | objects | {message, errors}
+            ' <<< "$response")
+            if [[ -n $details ]]; then
+              printf 'Buildkite API error: %s\n' "$details" >&2
+            fi
+            exit 1
+          fi
           build_url=$(jq -er '.web_url | strings | select(length > 0)' <<< "$response")
           printf 'Buildkite: %s\nCommit: %s\n' "$build_url" "$TEST_COMMIT" | tee -a "$GITHUB_STEP_SUMMARY"
